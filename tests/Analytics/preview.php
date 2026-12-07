@@ -13,7 +13,16 @@ $file = realpath($public.$path);
 if ($file && str_starts_with($file, $public.DIRECTORY_SEPARATOR) && is_file($file)
     && preg_match('/\.(?:css|js|png|webp|jpg|jpeg|svg|ico|woff2?|ttf)$/i', $file)) return false;
 
-if (!preg_match('#^/(?:$|assets/|rendez-vous/types(?:/[12])?$|audience/frame$|login$|politique-de-confidentialite$|rendez-vous/type/[12]/form$)#', $path)) {
+// Optional offline copies of the six FullCalendar assets already referenced by base.html.twig.
+if (preg_match('#^/__calendar_test/(core|daygrid|timegrid|interaction|bootstrap5|fr)\.js$#', $path, $match)) {
+    $script = dirname(__DIR__, 2).'/var/cookie-calendar-assets/'.$match[1].'.js';
+    if (!is_file($script)) { http_response_code(404); exit; }
+    header('Content-Type: application/javascript');
+    readfile($script);
+    exit;
+}
+
+if (!preg_match('#^/(?:$|assets/|api/fixed-slots-range$|rendez-vous/types(?:/[12])?$|audience/frame$|login$|politique-de-confidentialite$|rendez-vous/type/[12]/form$)#', $path)) {
     http_response_code(404); exit;
 }
 require dirname(__DIR__).'/Prestations/bootstrap.php';

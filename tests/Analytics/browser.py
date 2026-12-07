@@ -3,6 +3,8 @@
 php -d xdebug.mode=off -S 127.0.0.1:8019 -t public tests/Analytics/preview.php
 Launch headless Chrome on CDP port 9231 with an isolated profile, then run this file.
 Only same-origin GET/HEAD may reach the local harness. No external request is continued.
+Optional --with-calendar replays the six pinned FullCalendar files from
+var/cookie-calendar-assets/{core,daygrid,timegrid,interaction,bootstrap5,fr}.js.
 """
 import base64
 import json
@@ -15,10 +17,15 @@ from urllib.parse import urlsplit
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Prestations'))
 import browser as driver
+from consent_ui import check_consent_ui
 
 driver.ORIGIN = ORIGIN = 'http://127.0.0.1:8019'
 ARTIFACTS = Path(__file__).resolve().parents[2] / 'var/analytics-tests'
 ARTIFACTS.mkdir(parents=True, exist_ok=True)
+CALENDAR_CDN = 'https://cdn.jsdelivr.net/npm/@fullcalendar/'
+CALENDAR_URLS = {f'{CALENDAR_CDN}{package}@6.1.20/index.global.min.js': package + '.js'
+                 for package in ('core', 'daygrid', 'timegrid', 'interaction', 'bootstrap5')}
+CALENDAR_URLS[CALENDAR_CDN + 'core@6.1.20/locales/fr.global.min.js'] = 'fr.js'
 MOCK = r"""
 (() => {
   let configuration;
@@ -71,6 +78,8 @@ class Browser(driver.Browser):
                 self.send('Fetch.failRequest', {'requestId':request_id, 'errorReason':'BlockedByClient'})
             else:
                 self.fulfill(request_id, MOCK)
+        elif '--with-calendar' in sys.argv and url in CALENDAR_URLS:
+            self.send('Fetch.continueRequest', {'requestId':request_id, 'url':ORIGIN + '/__calendar_test/' + CALENDAR_URLS[url]})
         elif url == ORIGIN + '/__analytics_test/collect':
             self.commands.append(json.loads(req['postData']))
             self.fulfill(request_id, '{}', 'application/json')
@@ -110,7 +119,7 @@ class Browser(driver.Browser):
         self.call('Page.navigate', {'url':ORIGIN + path})
         self.wait('!!document.querySelector("[data-analytics-config]") && document.readyState !== "loading"')
         self.settle()
-        self.wait('document.querySelector("[data-analytics-status]")?.textContent !== "" || !JSON.parse(document.querySelector("[data-analytics-config]").dataset.analyticsConfig).enabled')
+        self.wait('!!document.querySelector("dialog:modal") || !document.querySelector("[data-analytics-manage]").hidden')
 
     def events(self, name=None):
         return [item['command'] for item in self.commands if item['command'][0] == 'event' and (name is None or item['command'][1] == name)]
@@ -122,6 +131,22 @@ class Browser(driver.Browser):
     def click(self, selector):
         self.evaluate(f'document.querySelector({json.dumps(selector)}).click()')
         self.settle()
+
+    def key(self, key, code, modifiers=0):
+        for kind in ('keyDown', 'keyUp'):
+            self.call('Input.dispatchKeyEvent', {'type':kind, 'key':key, 'code':key, 'windowsVirtualKeyCode':code, 'modifiers':modifiers,
+                'text':'\r' if key == 'Enter' and kind == 'keyDown' else ''})
+        self.settle()
+
+    def save_choice(self, accepted):
+        self.click('[data-analytics-manage]')
+        if self.evaluate('document.querySelector("#analytics-audience").checked') != accepted:
+            self.click('#analytics-audience')
+        self.click('[data-analytics-save]')
+
+    def capture(self, name):
+        shot = self.call('Page.captureScreenshot', {'format':'png','captureBeyondViewport':False})
+        (ARTIFACTS / name).write_bytes(base64.b64decode(shot['data']))
 
     def reset(self, mode='enabled'):
         self.tag_mode = 'mock'
@@ -139,6 +164,7 @@ def failure(kind, value, traceback):
     print('JavaScript errors:', json.dumps(b.errors, ensure_ascii=False))
     sys.__excepthook__(kind, value, traceback)
 sys.excepthook = failure
+b.call('Page.enable')
 b.call('Network.enable')
 b.call('Runtime.enable')
 b.call('Fetch.enable', {'patterns':[{'urlPattern':'*','requestStage':'Request'}]})
@@ -154,6 +180,12 @@ transport_checks = b.evaluate('(async () => {'+policy_source+'\n'+transport_sour
 checks.append('transport guard: '+str(len(transport_checks))+' deterministic assertions passed')
 if '--transport-only' in sys.argv:
     print(json.dumps(transport_checks,indent=2))
+    sys.exit(0)
+
+if '--consent-only' in sys.argv:
+    check_consent_ui(b, checks, ORIGIN, '--with-calendar' in sys.argv)
+    print(json.dumps(checks, indent=2))
+    assert not b.errors, b.errors
     sys.exit(0)
 
 # Actual frame: a different valid agreement must not authorize an old queue, even
@@ -219,8 +251,7 @@ for authenticated in [False, True]:
     b.go(private_path)
     assert b.analytics_cookies() == original_cookies
     private_commands, private_tag_requests = len(b.commands), b.tag_requests
-    b.click('[data-analytics-manage]')
-    b.click('[data-analytics-choice="refused"]')
+    b.save_choice(False)
     assert not b.analytics_cookies()
     assert not b.evaluate('!!document.querySelector("iframe")')
     assert len(b.commands) == private_commands and b.tag_requests == private_tag_requests
@@ -264,31 +295,33 @@ if '--cookie-lifecycle-only' in sys.argv:
 
 for mode in ['disabled', 'missing', 'invalid']:
     b.reset(mode)
-    assert b.evaluate('document.querySelector("#analytics-consent").hidden')
+    assert not b.evaluate('document.querySelector("dialog").open')
     b.click('[data-analytics-manage]')
-    assert b.evaluate('document.querySelector("[data-analytics-choice]").hidden')
+    assert b.evaluate('document.querySelector("[data-analytics-information]").checkVisibility() && !document.querySelector("[data-analytics-save]").checkVisibility()')
     assert not b.tag_requests and not b.events()
-checks.append('disabled / absent / invalid ID: no tag and no consent prompt')
+checks.append('disabled / absent / invalid ID: information only, no tag or consent prompt')
 
 b.reset()
-assert not b.evaluate('document.querySelector("#analytics-consent").hidden')
+b.click('[data-analytics-customize]')
+assert not b.evaluate('document.querySelector("#analytics-audience").checked')
+b.click('#analytics-audience')
 b.click('[data-analytics-close]')
+assert b.evaluate('document.activeElement.matches("[data-analytics-customize]")')
 assert b.evaluate('localStorage.getItem("audience-consent")') is None
-b.click('[data-analytics-event="discover_session_click"]')
-b.wait('location.pathname === "/rendez-vous/types/1"')
 assert not b.tag_requests and not b.events()
-assert '_ga' not in b.evaluate('document.cookie')
-b.click('[data-analytics-manage]')
 b.click('[data-analytics-choice="refused"]')
 saved = b.evaluate('localStorage.getItem("audience-consent")')
 b.go('/rendez-vous/types')
 assert saved == b.evaluate('localStorage.getItem("audience-consent")')
-assert b.evaluate('document.querySelector("#analytics-consent").hidden')
-assert not b.tag_requests
-checks.append('close and pre-consent interactions do not consent; refusal persists without tag/cookies')
-
+assert not b.evaluate('document.querySelector("dialog").open')
 b.click('[data-analytics-manage]')
-b.click('[data-analytics-choice="accepted"]')
+assert not b.evaluate('document.querySelector("#analytics-audience").checked')
+b.key('Escape', 27)
+assert b.evaluate('document.activeElement.matches("[data-analytics-manage]")')
+assert not b.tag_requests
+checks.append('cancel discards draft without collecting; refusal persists on navigation and reopening')
+
+b.save_choice(True)
 b.wait('!!document.querySelector("iframe")')
 b.settle()
 assert len(b.events('page_view')) == 1, b.commands
@@ -335,8 +368,7 @@ checks.append('direct view counted once; raw query, fragment, DOM title and refe
 
 # Withdrawal after load deletes only our prefixed cookies, including domain/path variants.
 b.evaluate('document.cookie="unrelated=keep; path=/"; document.cookie="audience_G_TEST123456_ga_TEST123456=variant; path=/rendez-vous; domain=127.0.0.1"')
-b.click('[data-analytics-manage]')
-b.click('[data-analytics-choice="refused"]')
+b.save_choice(False)
 assert not b.evaluate('!!document.querySelector("iframe")')
 cookies = b.call('Network.getAllCookies')['cookies']
 assert not any(c['name'].startswith('audience_') for c in cookies), cookies
@@ -353,8 +385,7 @@ b.click('[data-analytics-choice="accepted"]')
 b.wait('!!document.querySelector("iframe")')
 b.settle()
 assert b.held
-b.click('[data-analytics-manage]')
-b.click('[data-analytics-choice="refused"]')
+b.save_choice(False)
 for request_id in b.held:
     b.fulfill(request_id, MOCK)
 b.held.clear()
@@ -368,11 +399,9 @@ b.reset()
 b.click('[data-analytics-choice="accepted"]')
 b.settle()
 b.evaluate('window.oldAnalyticsFetch = document.querySelector("iframe").contentWindow.fetch')
-b.click('[data-analytics-manage]')
-b.click('[data-analytics-choice="refused"]')
+b.save_choice(False)
 b.commands.clear()
-b.click('[data-analytics-manage]')
-b.click('[data-analytics-choice="accepted"]')
+b.save_choice(True)
 b.settle()
 assert len(b.events('page_view')) == 1, b.events()
 count = len(b.commands)
@@ -387,7 +416,7 @@ for value in ['{broken', json.dumps({'version':999,'choice':'accepted'}), json.d
     b.reset()
     b.evaluate(f'localStorage.setItem("audience-consent", {json.dumps(value)})')
     b.go('/')
-    assert not b.tag_requests and not b.evaluate('document.querySelector("#analytics-consent").hidden')
+    assert not b.tag_requests and b.evaluate('document.querySelector("#analytics-consent").open')
 checks.append('malformed, wrong-version and expired consent fail closed')
 
 # A blocked script never prevents a functional visit or reservation link.
@@ -414,6 +443,7 @@ b.wait('location.pathname === "/" && !!document.querySelector("[data-analytics-e
 b.settle()
 assert len(b.events('page_view')) == 3, b.events()
 assert b.tag_requests == 1, b.tag_requests
+assert b.evaluate('!document.querySelector("dialog").open && getComputedStyle(document.documentElement).overflowY !== "hidden"')
 checks.append('Turbo initial visit and cached history restoration counted once each, one tag instance')
 
 # Authenticated entry uses the actual Symfony security token and a synthetic user.
@@ -488,6 +518,7 @@ b.click('[data-analytics-choice="accepted"]')
 b.evaluate('window.__realNow = Date.now; Date.now = () => window.__realNow() + 367*86400000')
 b.wait('!document.querySelector("iframe")')
 assert '_ga' not in b.evaluate('document.cookie')
+assert b.evaluate('document.querySelector("dialog:modal").dataset.view') == 'welcome'
 b.evaluate('Date.now = window.__realNow')
 b.click('[data-analytics-choice="accepted"]')
 b.evaluate('localStorage.removeItem("audience-consent"); window.dispatchEvent(new StorageEvent("storage", {key:"audience-consent"}))')
@@ -498,6 +529,12 @@ b.evaluate('Storage.prototype.getItem = () => {throw Error("denied")}; Storage.p
 b.click('[data-analytics-choice="accepted"]')
 assert not b.evaluate('!!document.querySelector("iframe")')
 assert 'désactivée' in b.evaluate('document.querySelector("[data-analytics-status]").textContent')
+assert not b.evaluate('document.querySelector("dialog").open')
+b.click('[data-analytics-event="discover_session_click"]')
+b.wait('location.pathname === "/rendez-vous/types/1"')
+b.click('[data-analytics-event="reserve_click"]')
+b.wait('location.pathname === "/login"')
+assert not b.evaluate('!!document.querySelector("iframe")')
 checks.append('six calendar months with clamping; future/expired/invalid dates; cross-tab removal signal; unavailable storage fails closed')
 
 # Consent has its own module graph, so even an unrelated Google Maps import failing
@@ -512,27 +549,7 @@ assert not b.tag_requests
 b.mock_maps = True
 checks.append('consent and native public links remain usable when another Google dependency is blocked')
 
-# Consent controls: actual keyboard activation, identical buttons, mobile and both themes.
-for width, height in [(1365,900),(390,844)]:
-    b.call('Emulation.setDeviceMetricsOverride', {'width':width,'height':height,'deviceScaleFactor':1,'mobile':width < 500})
-    b.reset()
-    for theme in ['light','dark']:
-        b.evaluate(f'document.documentElement.dataset.bsTheme = {json.dumps(theme)}')
-        assert b.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        sizes = b.evaluate('Array.from(document.querySelectorAll("[data-analytics-choice]")).map(el => ({w:el.offsetWidth,h:el.offsetHeight,color:getComputedStyle(el).color,bg:getComputedStyle(el).backgroundColor}))')
-        assert sizes[0] == sizes[1] and sizes[0]['h'] >= 44, sizes
-        shot = b.call('Page.captureScreenshot', {'format':'png','captureBeyondViewport':False})
-        (ARTIFACTS / f'consent-{width}-{theme}.png').write_bytes(base64.b64decode(shot['data']))
-    b.evaluate('document.querySelector("[data-analytics-choice=accepted]").focus()')
-    for kind in ['keyDown','keyUp']:
-        b.call('Input.dispatchKeyEvent', {'type':kind,'key':'Tab','code':'Tab','windowsVirtualKeyCode':9})
-    assert b.evaluate('document.activeElement.dataset.analyticsChoice') == 'refused'
-    for kind in ['keyDown','keyUp']:
-        b.call('Input.dispatchKeyEvent', {'type':kind,'key':'Enter','code':'Enter','windowsVirtualKeyCode':13,'text':'\r'})
-    b.settle()
-    assert b.evaluate('JSON.parse(localStorage.getItem("audience-consent")).choice') == 'refused'
-    assert b.evaluate('document.activeElement.hasAttribute("data-analytics-manage")')
-checks.append('keyboard Tab/Enter and focus return; equal buttons; desktop/mobile light/dark without overflow')
+check_consent_ui(b, checks, ORIGIN, '--with-calendar' in sys.argv)
 
 report = {'checks':checks,'external_requests_blocked':b.blocked_external,
     'real_google_requests':0, 'javascript_errors':b.errors,

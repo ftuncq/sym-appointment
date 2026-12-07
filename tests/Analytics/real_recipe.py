@@ -24,6 +24,16 @@ CANARY = 'GA4_RECIPE_CANARY_'
 SENSITIVE_QUERY_KEYS = {'cid','sid','_p','client_id','session_id','user_id','uid','_ga','gclid','dclid','gdid'}
 
 
+def save_choice(driver, tab, accepted):
+    if driver.evaluate(tab, 'document.querySelector("dialog:modal")?.dataset.view === "welcome"'):
+        driver.click(tab, '[data-analytics-choice="' + ('accepted' if accepted else 'refused') + '"]')
+        return
+    driver.click(tab, '[data-analytics-manage]')
+    if driver.evaluate(tab, 'document.querySelector("#analytics-audience").checked') != accepted:
+        driver.click(tab, '#analytics-audience')
+    driver.click(tab, '[data-analytics-save]')
+
+
 def guard_checks():
     good = 'https://www.google-analytics.com/g/collect?tid=' + MEASUREMENT_ID
     assert allowed_external(good, 'POST', 'en=page_view') == 'collect'
@@ -190,10 +200,9 @@ def run_recipe(d, results):
     def withdraw(session, name):
         phase(name)
         # The consent module is independent and may initialize after the private DOM.
-        if not d.wait(session,'!!document.querySelector("[data-analytics-status]")?.textContent',30):
+        if not d.wait(session,'!!document.querySelector("dialog:modal, [data-analytics-manage]:not([hidden])")',30):
             raise RuntimeError('Consent coordinator not ready for withdrawal')
-        d.click(session,'[data-analytics-manage]')
-        d.click(session,'[data-analytics-choice="refused"]')
+        save_choice(d, session, False)
         marks = [o['time'] for o in d.observations if o['kind']=='consent-written' and o.get('choice')=='refused' and o['phase']==name]
         if not marks:
             raise RuntimeError('Withdrawal write was not observed')
@@ -207,8 +216,7 @@ def run_recipe(d, results):
 
     def accept(session, name):
         phase(name)
-        d.click(session,'[data-analytics-manage]')
-        d.click(session,'[data-analytics-choice="accepted"]')
+        save_choice(d, session, True)
         d.pump(10) # Real gtag batches events; drain the batch before changing the observed phase.
 
     phase('before-consent')
@@ -338,8 +346,7 @@ def run_recipe(d, results):
     phase('slow-library')
     d.call('Network.setCacheDisabled',{'cacheDisabled':True},tab)
     d.tag_mode = 'slow'
-    d.click(tab,'[data-analytics-manage]')
-    d.click(tab,'[data-analytics-choice="accepted"]')
+    save_choice(d, tab, True)
     for attempt in range(60):
         if d.held:
             break
@@ -369,8 +376,7 @@ def run_recipe(d, results):
     phase('google-failure')
     d.call('Network.setCacheDisabled',{'cacheDisabled':True},tab)
     d.tag_mode = 'fail'
-    d.click(tab,'[data-analytics-manage]')
-    d.click(tab,'[data-analytics-choice="accepted"]')
+    save_choice(d, tab, True)
     d.pump(2)
     check('Google failure is actually injected',any(r['kind']=='library' and r['decision']=='block'
         and r['phase']=='google-failure' for r in d.requests.values()))
@@ -406,7 +412,7 @@ def native_click_recipe(d, results):
         d.phase = label+'-detail'
         d.go(tab,'/rendez-vous/types/1')
         if not authenticated:
-            if not d.wait(tab,'document.querySelector("[data-analytics-status]")?.textContent === "Aucun accord en cours."',30):
+            if not d.wait(tab,'document.querySelector("dialog:modal")?.dataset.view === "welcome"',30):
                 raise RuntimeError('Consent coordinator did not initialize; native diagnostic not exercised')
             d.click(tab,'[data-analytics-choice="accepted"]')
         d.pump(10)
@@ -420,8 +426,7 @@ def native_click_recipe(d, results):
         results['checks'].append({'name':label+' native private arrival','passed':landed and not d.evaluate(tab,'!!document.querySelector("iframe")')})
         print(label+' native navigation observed',flush=True)
     d.phase = 'focused-final-refusal'
-    d.click(tab,'[data-analytics-manage]')
-    d.click(tab,'[data-analytics-choice="refused"]')
+    save_choice(d, tab, False)
     d.pump(3)
     results['checks'].append({'name':'Focused cleanup: no frame or cookies','passed':not d.cookies(tab) and not d.evaluate(tab,'!!document.querySelector("iframe")')})
 
@@ -433,10 +438,9 @@ def withdrawal_recipe(d, results, delays=(3,)):
     for index, delay in enumerate(delays):
         d.phase=f'accept-{index}'
         d.go(first,'/')
-        if not d.wait(first,'!!document.querySelector("[data-analytics-status]")?.textContent',30):
+        if not d.wait(first,'!!document.querySelector("dialog:modal, [data-analytics-manage]:not([hidden])")',30):
             raise RuntimeError('Consent coordinator did not initialize')
-        d.click(first,'[data-analytics-manage]')
-        d.click(first,'[data-analytics-choice="accepted"]')
+        save_choice(d, first, True)
         d.pump(7)
         if not d.cookies(first) or not d.events(d.phase):
             raise RuntimeError('Real Analytics did not initialize')
@@ -457,7 +461,7 @@ def withdrawal_recipe(d, results, delays=(3,)):
         d.call('Page.bringToFront',session=first)
         d.phase=f'withdraw-{index}'
         # Do not add click()'s 600ms pause between opening the panel and writing refusal.
-        d.evaluate(first,'document.querySelector("[data-analytics-manage]").click(); document.querySelector("[data-analytics-choice=refused]").click()')
+        d.evaluate(first,'document.querySelector("[data-analytics-manage]").click(); document.querySelector("#analytics-audience").click(); document.querySelector("[data-analytics-save]").click()')
         marks=[o['time'] for o in d.observations if o['kind']=='consent-written'
             and o.get('choice')=='refused' and o['phase']==d.phase]
         if not marks: raise RuntimeError('Completed consent write not observed')

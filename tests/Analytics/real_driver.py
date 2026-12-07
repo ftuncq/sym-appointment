@@ -108,7 +108,10 @@ OBSERVER = r"""
   }});
   addEventListener('pageshow', event => notify({kind:'pageshow',persisted:event.persisted,path:location.pathname}));
   addEventListener('click', event => {
-    if (event.target.closest?.('[data-analytics-choice="refused"]')) notify({kind:'withdrawal'});
+    if (event.target.closest?.('[data-analytics-choice="refused"]') ||
+        (event.target.closest?.('[data-analytics-save]') && !document.querySelector('#analytics-audience').checked)) {
+      notify({kind:'withdrawal'});
+    }
   },true);
 })();
 """

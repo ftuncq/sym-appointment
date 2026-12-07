@@ -1,16 +1,43 @@
-<div data-analytics-config="{{ analytics.clientConfig(app.request)|json_encode|e('html_attr') }}">
-    <div class="analytics-preferences">
-        <button type="button" class="btn btn-outline-secondary" data-analytics-manage aria-controls="analytics-consent" aria-expanded="false">Gérer mes cookies</button>
-    </div>
-    <section id="analytics-consent" class="analytics-consent" aria-labelledby="analytics-consent-title" hidden>
-        <h2 id="analytics-consent-title" tabindex="-1">Mesure d’audience</h2>
-        <p data-analytics-information>Avec votre accord, Google Analytics mesure les consultations de nos pages publiques et les clics vers la réservation. Refuser ne change ni la navigation ni la réservation. Votre choix est conservé six mois et reste modifiable ici.</p>
-        <p><a href="{{ path('app_privacy') }}">Politique de confidentialité</a></p>
-        <div class="analytics-consent-actions">
-            <button type="button" class="btn btn-outline-primary" data-analytics-choice="accepted">Accepter</button>
-            <button type="button" class="btn btn-outline-primary" data-analytics-choice="refused">Refuser</button>
-            <button type="button" class="btn btn-link" data-analytics-close>Fermer</button>
-        </div>
-        <p data-analytics-status role="status" class="mb-0"></p>
-    </section>
+<div class="analytics-preferences" data-analytics-config="{{ analytics.clientConfig(app.request)|json_encode|e('html_attr') }}">
+    <button type="button" class="analytics-manage" data-analytics-manage aria-haspopup="dialog" aria-controls="analytics-consent" hidden>Gérer mes cookies</button>
+    <dialog id="analytics-consent" class="analytics-consent" aria-labelledby="analytics-welcome-title">
+        <section data-analytics-welcome>
+            <header class="analytics-heading">
+                <img src="{{ asset('img/logo.png') }}" alt="" class="analytics-logo">
+                <h2 id="analytics-welcome-title" tabindex="-1">Vos préférences de cookies</h2>
+            </header>
+            <p>Avec votre accord, <strong>Google Analytics</strong> mesure les consultations de nos pages publiques et les clics vers la réservation. Vous pouvez refuser et prendre rendez-vous normalement. Votre choix est conservé six mois et reste modifiable à tout moment.</p>
+            <div class="analytics-choices">
+                <button type="button" data-analytics-choice="refused">Tout refuser</button>
+                <button type="button" data-analytics-choice="accepted">Tout accepter</button>
+            </div>
+            <div class="analytics-links">
+                <a href="{{ path('app_privacy') }}">Politique de confidentialité</a>
+                <button type="button" class="analytics-link" data-analytics-customize>Personnaliser</button>
+            </div>
+        </section>
+        <section data-analytics-details hidden>
+            <header class="analytics-heading">
+                <h2 id="analytics-detail-title" tabindex="-1">Mes préférences de cookies</h2>
+                <button type="button" class="analytics-close" data-analytics-close aria-label="Fermer les préférences"><span aria-hidden="true">×</span></button>
+            </header>
+            <div class="analytics-row">
+                <strong>Fonctionnement du site</strong>
+                <span>Toujours actif</span>
+            </div>
+            <div class="analytics-row">
+                <div>
+                    <label for="analytics-audience">Mesure d’audience avec Google Analytics</label>
+                    <p id="analytics-explanation">Mesure les consultations des pages publiques et les clics vers la réservation.</p>
+                    <p data-analytics-information hidden>La mesure d’audience Google Analytics est désactivée sur ce site. Aucun consentement Analytics n’est demandé.</p>
+                </div>
+                <input id="analytics-audience" type="checkbox" role="switch" aria-describedby="analytics-explanation">
+            </div>
+            <div class="analytics-links">
+                <a href="{{ path('app_privacy') }}">Politique de confidentialité</a>
+                <button type="button" class="analytics-save" data-analytics-save>Enregistrer mes choix</button>
+            </div>
+        </section>
+    </dialog>
+    <p class="analytics-notice" data-analytics-status role="status"></p>
 </div>

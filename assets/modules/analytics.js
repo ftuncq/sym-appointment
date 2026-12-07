@@ -9,9 +9,12 @@ let servicesSeen = new WeakSet();
 let navigating = false;
 let hadValidConsent = false;
 let agreementDate;
-let focusReturn;
+let previousChoice;
+let fromWelcome = false;
+let storageFailed = false;
 const panel = () => document.getElementById('analytics-consent');
-const consent = () => readConsent();
+const manage = () => document.querySelector('[data-analytics-manage]');
+const consent = () => storageFailed ? null : readConsent();
 const consentAllowsAnalytics = (candidate = config) => configured(candidate) && consent()?.choice === 'accepted';
 const permitted = () => consentAllowsAnalytics() && config.page && !navigating;
 const visible = element => element?.isConnected && element.getClientRects().length > 0
@@ -32,30 +35,94 @@ function stop(erase = true) {
     if (erase) clearCookies(config);
 }
 
-function openPanel(manual = false) {
-    if (!panel()) return;
-    panel().hidden = false;
-    document.querySelector('[data-analytics-manage]')?.setAttribute('aria-expanded', 'true');
-    if (manual) {
-        focusReturn = document.activeElement;
-        document.getElementById('analytics-consent-title').focus();
+function showPanel(view) {
+    const dialog = panel();
+    const welcome = view === 'welcome';
+    const active = configured(config);
+    const title = welcome ? 'analytics-welcome-title' : 'analytics-detail-title';
+    dialog.dataset.view = view;
+    dialog.querySelector('[data-analytics-welcome]').hidden = !welcome;
+    dialog.querySelector('[data-analytics-details]').hidden = welcome;
+    dialog.setAttribute('aria-labelledby', title);
+    if (!welcome) {
+        const toggle = dialog.querySelector('#analytics-audience');
+        toggle.checked = active && consent()?.choice === 'accepted';
+        toggle.disabled = !active;
+        toggle.hidden = !active;
+        dialog.querySelector('#analytics-explanation').hidden = !active;
+        dialog.querySelector('[data-analytics-information]').hidden = active;
+        dialog.querySelector('[data-analytics-save]').hidden = !active;
     }
-}
-function closePanel() {
-    if (panel()) panel().hidden = true;
-    document.querySelector('[data-analytics-manage]')?.setAttribute('aria-expanded', 'false');
-    if (panel()?.contains(document.activeElement)) (focusReturn?.isConnected ? focusReturn : document.querySelector('[data-analytics-manage]'))?.focus();
-    focusReturn = null;
+    document.querySelector('[data-analytics-status]').textContent = '';
+    if (!dialog.open) dialog.showModal();
+    dialog.scrollTop = 0;
+    document.getElementById(title).focus({ preventScroll: true });
 }
 
-function updatePanel() {
-    const active = configured(config);
-    document.querySelectorAll('[data-analytics-choice]').forEach(button => { button.hidden = !active; });
-    const information = document.querySelector('[data-analytics-information]');
-    if (!active && information) information.textContent = 'La mesure d’audience Google Analytics est désactivée sur ce site. Aucun consentement Analytics n’est demandé.';
-    const status = document.querySelector('[data-analytics-status]');
-    if (status) status.textContent = !active ? '' : consent()?.choice === 'accepted' ? 'Choix actuel : accepté.'
-        : consent()?.choice === 'refused' ? 'Choix actuel : refusé.' : 'Aucun accord en cours.';
+function closePanel(returnFocus = false) {
+    panel()?.close();
+    fromWelcome = false;
+    if (manage()) {
+        manage().hidden = false;
+        if (returnFocus) manage().focus({ preventScroll: true });
+    }
+}
+
+function cancelPanel() {
+    if (fromWelcome) {
+        fromWelcome = false;
+        showPanel('welcome');
+        panel().querySelector('[data-analytics-customize]').focus();
+    } else {
+        closePanel(true);
+    }
+}
+
+function updatePanel(record, newPage) {
+    const dialog = panel();
+    if (!dialog) return;
+    if (newPage || record?.date !== previousChoice?.date || record?.choice !== previousChoice?.choice) {
+        const wasOpen = dialog.open;
+        closePanel(wasOpen);
+        const privacyPath = dialog.querySelector('a').pathname;
+        if (configured(config) && !record && !storageFailed && location.pathname !== privacyPath) {
+            manage().hidden = true;
+            showPanel('welcome');
+        }
+    }
+    previousChoice = record;
+}
+
+function recoverRefusal() {
+    if (readConsent()?.choice === 'refused') return 'Votre refus est déjà enregistré.';
+    try {
+        localStorage.removeItem(CONSENT_KEY);
+    } catch { /* Check the actual shared state even if removal failed. */ }
+    try {
+        if (localStorage.getItem(CONSENT_KEY) === null) {
+            return 'La mesure d’audience est désactivée. Votre refus n’a pas pu être mémorisé. Votre choix sera redemandé lors d’une prochaine visite.';
+        }
+    } catch { /* Without a readable result we cannot confirm withdrawal elsewhere. */ }
+    return 'Le retrait n’a pas pu être mémorisé. La mesure d’audience est désactivée dans cet onglet. Un ancien accord peut encore s’appliquer dans un autre onglet ou après rechargement.';
+}
+
+function applyChoice(choice) {
+    if (choice === 'refused') stop();
+    const date = Date.now();
+    try {
+        localStorage.setItem(CONSENT_KEY, JSON.stringify({ version: CONSENT_VERSION, choice, date, expires: sixMonthsAfter(date) }));
+        storageFailed = false;
+    } catch {
+        storageFailed = true;
+        if (choice !== 'refused') stop();
+        closePanel(true);
+        document.querySelector('[data-analytics-status]').textContent = choice === 'refused'
+            ? recoverRefusal()
+            : 'Le choix ne peut pas être mémorisé. La mesure d’audience reste désactivée dans cet onglet.';
+        return;
+    }
+    closePanel(true);
+    sync();
 }
 
 function start() {
@@ -98,15 +165,14 @@ function sync() {
     if (!node) { stop(); return; }
     try { config = JSON.parse(node.dataset.analyticsConfig); } catch { stop(); return; }
     config.page = config.page && safePage(config, config.page.path);
-    if (body !== document.body) {
+    const newPage = body !== document.body;
+    if (newPage) {
         body = document.body;
         pageSent = false;
         servicesSeen = new WeakSet();
         navigating = false;
-        closePanel();
-        if (configured(config) && !consent()) openPanel();
     }
-    updatePanel();
+    updatePanel(consent(), newPage);
     hadValidConsent = consentAllowsAnalytics();
     const nextAgreement = hadValidConsent ? consent()?.date : undefined;
     if (nextAgreement !== agreementDate) {
@@ -137,21 +203,24 @@ window.addEventListener('message', event => {
 
 document.addEventListener('click', event => {
     if (!(event.target instanceof Element)) return;
-    if (event.target.closest('[data-analytics-manage]')) { updatePanel(); openPanel(true); return; }
-    if (event.target.closest('[data-analytics-close]')) { closePanel(); return; }
-    const choice = event.target.closest('[data-analytics-choice]')?.dataset.analyticsChoice;
-    if (configured(config) && ['accepted', 'refused'].includes(choice)) {
-        const date = Date.now();
-        try {
-            localStorage.setItem(CONSENT_KEY, JSON.stringify({ version: CONSENT_VERSION, choice, date, expires: sixMonthsAfter(date) }));
-        } catch {
-            stop();
-            document.querySelector('[data-analytics-status]').textContent = 'Le choix ne peut pas être mémorisé. La mesure d’audience reste désactivée.';
-            return;
+    if (event.target.closest('[data-analytics-manage]')) {
+        fromWelcome = false;
+        showPanel('details');
+        return;
+    }
+    if (panel()?.open && panel().contains(event.target)) {
+        if (event.target.closest('[data-analytics-customize]')) {
+            fromWelcome = true;
+            showPanel('details');
+        } else if (event.target.closest('[data-analytics-close]')) {
+            cancelPanel();
+        } else if (configured(config)) {
+            const choice = event.target.closest('[data-analytics-choice]')?.dataset.analyticsChoice;
+            if (panel().dataset.view === 'welcome' && ['accepted', 'refused'].includes(choice)) applyChoice(choice);
+            if (panel().dataset.view === 'details' && event.target.closest('[data-analytics-save]')) {
+                applyChoice(panel().querySelector('#analytics-audience').checked ? 'accepted' : 'refused');
+            }
         }
-        if (choice === 'refused') stop();
-        closePanel();
-        sync();
         return;
     }
     const link = event.target.closest('[data-analytics-event]');
@@ -164,7 +233,38 @@ document.addEventListener('click', event => {
     }
     // No preventDefault, timeout, event_callback or dependency on Google for links.
 }, true);
-document.addEventListener('keydown', event => { if (event.key === 'Escape' && !panel()?.hidden) closePanel(); });
+document.addEventListener('keydown', event => {
+    const dialog = panel();
+    if (!dialog?.open) return;
+    if (event.key === 'Escape') {
+        event.preventDefault();
+        cancelPanel();
+        return;
+    }
+    if (event.key !== 'Tab') return;
+    const controls = Array.from(dialog.querySelectorAll('button, a[href], input:enabled'))
+        .filter(control => control.getClientRects().length);
+    const first = controls[0];
+    const last = controls.at(-1);
+    if (event.shiftKey && (document.activeElement === first || document.activeElement.matches('h2'))) {
+        event.preventDefault();
+        last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+    }
+});
+document.addEventListener('cancel', event => {
+    if (event.target !== panel()) return;
+    event.preventDefault();
+    cancelPanel();
+}, true);
+document.addEventListener('turbo:before-cache', () => {
+    closePanel();
+    if (manage()) manage().hidden = true;
+    const notice = document.querySelector('[data-analytics-status]');
+    if (notice) notice.textContent = '';
+});
 
 document.addEventListener('turbo:before-visit', event => {
     const target = new URL(event.detail.url, location.origin);
@@ -189,7 +289,6 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 window.addEventListener('storage', event => {
     if (event.key === CONSENT_KEY || event.key === null) {
         sync();
-        if (configured(config) && !consent()) openPanel();
     }
 });
 window.addEventListener('pagehide', () => { navigating = true; stop(!consentAllowsAnalytics()); });
@@ -198,9 +297,8 @@ window.addEventListener('pageshow', event => {
 });
 setInterval(() => {
     // Consent can expire on a private page where cookies remain but no frame exists.
-    if (config && hadValidConsent !== consentAllowsAnalytics()) {
+    if (config && (previousChoice?.date !== consent()?.date || hadValidConsent !== consentAllowsAnalytics())) {
         sync();
-        if (!consent()) openPanel();
     } else if (frame && !permitted()) {
         stop(!consentAllowsAnalytics());
     }
